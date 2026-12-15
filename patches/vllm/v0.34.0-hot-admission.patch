@@ -1,0 +1,80 @@
+--- a/vllm/config/attention.py
++++ b/vllm/config/attention.py
+@@ -28,6 +28,9 @@
+     physical allocation is rounded up to the GPU cache block size selected
+     from the active backends.
+     """
++
++    reserve_hot_on_admission: bool = False
++    """Allocate per-request Hot pages from the first scheduled forward."""
+
+     eager_host_mirror: bool = True
+     """Mirror decode-written KV rows to the host pool during the forward so
+--- a/vllm/v1/kv_cache_interface.py
++++ b/vllm/v1/kv_cache_interface.py
+@@ -492,6 +492,7 @@
+
+     page_size: int
+     blocks_per_request: int
++    reserve_on_admission: bool = False
+
+     @property
+     def prefix_cacheable(self) -> bool:
+--- a/vllm/v1/hisparse/layout.py
++++ b/vllm/v1/hisparse/layout.py
+@@ -195,6 +195,9 @@
+                     block_size=gpu_block_size,
+                     page_size=page_size,
+                     blocks_per_request=hot_blocks_per_request,
++                    reserve_on_admission=(
++                        vllm_config.attention_config.hisparse_config.reserve_hot_on_admission
++                    ),
+                 ),
+                 enable_kv_transfer=False,
+             )
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -2443,7 +2443,12 @@
+         resumes_host_prefix = (
+             num_local_computed_tokens > 0 and request_id not in self.num_cached_block
+         )
+-        if host_import or resumes_host_prefix or request_id in self.hot_required:
++        if (
++            self.kv_cache_spec.reserve_on_admission
++            or host_import
++            or resumes_host_prefix
++            or request_id in self.hot_required
++        ):
+             return self.get_num_required_blocks(request_id)
+         return 0
+
+@@ -2480,7 +2485,10 @@
+     ) -> list[KVCacheBlock]:
+         # Cold admissions can bypass add_local_computed_blocks.
+         self.num_cached_block[request_id] = 0
+-        if request_id not in self.hot_required:
++        if (
++            not self.kv_cache_spec.reserve_on_admission
++            and request_id not in self.hot_required
++        ):
+             return []
+         req_blocks = self.req_to_blocks[request_id]
+         num_new_blocks = self.blocks_per_request - len(req_blocks)
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py
+@@ -61,6 +61,7 @@
+     row_mirrors: dict[str, tuple[SparseKVRowMirror, ...]]
+     all_context_pages_resident: bool
+     residency_updates: dict[str, SparseKVResidencyUpdate]
++    admitted_request_ids: tuple[str, ...] = ()
+
+
+ @dataclass
+@@ -199,6 +200,7 @@
+             self.coordinator.take_residency_updates(
+                 scheduler_output.num_scheduled_tokens
+             ),
++            admitted_request_ids=tuple(r.req_id for r in scheduler_output.scheduled_new_reqs),
+         )
+
+     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:

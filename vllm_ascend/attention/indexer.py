@@ -1231,7 +1231,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 return_local=self._local_topk,
                 visible_lengths=pack_visible_lengths,
             )
-        return DeviceOperator.indexer_select_post_process(
+        select = DeviceOperator.indexer_select_post_process
+        if get_ascend_config().recent_page_config.role == "decode":
+            from vllm_ascend.hisparse.recent_page.indexer import select
+        return select(
             q_li,
             q_li_scale,
             q_li_shape_ori,
@@ -1932,11 +1935,15 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         if self._qli_metadata_buffers is not None and num_reqs:
             # All layers in this group consume the same lengths and CANN
             # contract. Refresh before each forward, including graph replay.
+            if get_ascend_config().recent_page_config.role == "decode":
+                from vllm_ascend.hisparse.recent_page.indexer import ordered_metadata as metadata_op
+            else:
+                metadata_op = DeviceOperator.get_indexer_metadata_op()
             metadata.qli_inputs = self._qli_metadata_buffers.build(
                 buffer_key,
                 query_start_loc,
                 actual_seq_lengths_key,
-                DeviceOperator.get_indexer_metadata_op(),
+                metadata_op,
             )
         if self._device_metadata_enabled and kv_gather_block_ids is None:
             self._defer_local_qli_metadata(metadata)

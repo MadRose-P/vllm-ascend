@@ -508,6 +508,21 @@ class ExpertOffloadConfig:
 
 
 @config
+class RecentPageConfig:
+    """IndexShare recent-page cache for GLM on Ascend 950."""
+
+    role: Literal["off", "prefill", "decode"] = "off"
+    echo_library: str | None = None
+    bf16_indexer_library: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_libraries(self):
+        if self.role == "decode" and not (self.echo_library and self.bf16_indexer_library):
+            raise ValueError("Recent-page decode requires echo_library and bf16_indexer_library")
+        return self
+
+
+@config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
 
@@ -756,6 +771,7 @@ class AscendConfig:
     enable_sp_by_pass: bool = False
     enable_sparse_sfa_turboquant: bool = False
     enable_sparse_sfa_c8: bool = False
+    recent_page_config: RecentPageConfig = dataclasses.field(default_factory=RecentPageConfig)
     enable_sparse_li_c8: bool = False
     enable_sparse_li_c4: bool = False
     pd_tp_ratio: int = 1
@@ -1028,6 +1044,41 @@ class AscendConfig:
             self._sparse_li_c4_layer_names,
         ) = self._parse_sparse_li_layers_from_quant_config(quant_config, ("W8A8_MXFP8",))
         self._sparse_li_layer_filter_enabled = self._has_sparse_li_layer_config(quant_config)
+        recent = self.recent_page_config
+        if recent.role != "off":
+            model_type = vc.model_config.hf_text_config.model_type
+            if not is_950() or not (
+                model_type == "glm_moe_dsa" or (is_draft_config_context() and model_type == "deepseek_mtp")
+            ):
+                raise ValueError("Recent pages require an Ascend 950 GLM IndexShare model")
+            with open(os.path.join(vc.model_config.model, "quant_model_description.json"), encoding="utf-8") as file:
+                declarations = json.load(file)
+            from vllm.model_executor.models.utils import extract_layer_index
+
+            ids = {
+                extract_layer_index(name)
+                for name, value in declarations.items()
+                if name.endswith(".indexer.quant_type") and value == "FP8_DYNAMIC"
+            }
+            if not ids:
+                raise ValueError("Recent pages require checkpoint FP8_DYNAMIC indexer declarations")
+            self._sparse_li_c8_layer_ids = ids
+            self._sparse_li_c8_layer_names = set()
+            self._sparse_li_layer_filter_enabled = True
+            if recent.role == "decode":
+                parallel = vc.parallel_config
+                if any(
+                    size != 1
+                    for size in (
+                        parallel.tensor_parallel_size,
+                        parallel.pipeline_parallel_size,
+                        parallel.decode_context_parallel_size,
+                        parallel.prefill_context_parallel_size,
+                    )
+                ):
+                    raise ValueError("Recent-page decode requires TP1, PP1, DCP1 and PCP1")
+                if not getattr(vc.attention_config.hisparse_config, "reserve_hot_on_admission", False):
+                    raise ValueError("Recent-page decode requires vLLM 0.34 with reserve_hot_on_admission enabled")
         # vLLM #60517 removed the torch.compile-based sequence-parallelism pass
         # (and `PassConfig.enable_sp`).
 
