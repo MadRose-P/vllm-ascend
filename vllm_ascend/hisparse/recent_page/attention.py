@@ -114,9 +114,9 @@ class RecentHiSparseImpl(AscendHiSparseImpl):
         owners = m.req_id_per_token[:n].contiguous()
         ends = m.query_start_loc[1 : b + 1].contiguous()
         ids = group.request_ids[:b]
-        pages = cache.source_block_table[:b]
-        host_blocks = rt.host_cache.size(0) // block
         if rt.is_group_leader:
+            pages = cache.source_block_table[:b]
+            host_blocks = rt.host_cache.size(0) // block
             # HMA may assign a different Hot page to a live request. All layers
             # share Echo state, so a change in any member invalidates that row.
             for member in cache.index_group_caches:
@@ -129,10 +129,29 @@ class RecentHiSparseImpl(AscendHiSparseImpl):
             group.prepare(logical[:n], ids, owners, ends, positions, positions + 1, pages, block, host_blocks)
         hot = rt.hot.cache
         hot_table = rt.hot_block_table[:b]
-        desc = history_rows(plan, b, pages, hot_table, block, host_blocks, hot.size(0))
-        self.load_history(rt, desc)
+        self._load_current_history(m)
         physical = attention_rows(group.slots, owners, hot_table, plan.capacity, block, hot.size(0), plan.batch)
         return self._attention_physical(query[:n], rope[:n], hot, physical, pack_rows=self.rows.pack)
+
+    def _load_current_history(self, metadata):
+        rt = self.hisparse_cache.runtime
+        self.load_history(rt, self._history_descriptors(metadata))
+
+    def _history_descriptors(self, metadata, *, parts=1, part=0):
+        cache = self.hisparse_cache
+        rt = cache.runtime
+        b, block = metadata.num_decodes, metadata.block_size
+        return history_rows(
+            self.echo.plan,
+            b,
+            cache.source_block_table[:b],
+            rt.hot_block_table[:b],
+            block,
+            rt.host_cache.size(0) // block,
+            rt.hot.cache.size(0),
+            parts=parts,
+            part=part,
+        )
 
     @staticmethod
     def load_history(runtime, descriptors):

@@ -481,7 +481,12 @@ class AscendSFABackend(AttentionBackend):
     @staticmethod
     def get_impl_cls() -> type["AscendSFAImpl"]:
         if get_current_vllm_config().attention_config.hisparse_config is not None:
-            if get_ascend_config().recent_page_config.role == "decode":
+            recent = get_ascend_config().recent_page_config
+            if recent.role == "decode":
+                if recent.projection_overlap != "serial":
+                    from vllm_ascend.hisparse.recent_page.projection import ProjectionAttention
+
+                    return ProjectionAttention
                 from vllm_ascend.hisparse.recent_page.attention import RecentHiSparseImpl
 
                 return RecentHiSparseImpl

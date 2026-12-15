@@ -27,3 +27,9 @@
 ## 迁入框架后的验证
 
 在两卡 950、DP2/EP2、11 层 GLM target 上对照原生 HiSparse 的同一组贪心输出。MTP0 和 MTP3 各有 6 条请求，每条生成 16 个 token，两档各 96 个 token 逐项相等。每档观测到 90 次真实 target 整图回放，MTP3 另有 90 次 draft prefill 图和 90 次 draft decode 图回放。输入长度覆盖 19–20、145–146、2113–2114，包含超过 TopK 的历史 miss。
+
+## 投影掩盖实验
+
+实验分支在同一 IndexShare 组内为后继 target 层发起历史搬运。由 `recent_page_config.projection_overlap` 选择调度方式。默认 `serial` 保持串行。`whole` 在前一层 V-up/O 投影窗口内搬完后继层的历史 miss。`split` 把每个请求的偶数序号 miss 安排在该 V-up/O 窗口，奇数序号安排在后继层的 Q/K-up 投影窗口。各窗口末尾由主流等待完成事件。组首、混合批与 draft 沿用原有路径。[投影接入点](../../../../vllm_ascend/hisparse/recent_page/projection.py) · [原实验的逐边 profiling](https://gitcode.com/pengshihao/kv-decode/tree/bf6efeb5bc18a86306ef580e23b9bae2e95be0af/experiments/projection034)
+
+在本分支的两卡减层模型上，`whole` 和 `split` 分别独立捕图。MTP0、MTP3 的四次验证各覆盖 6 条请求，均有 96/96 个输出 token 与原生 HiSparse 逐个一致。每次有 90 次 target 整图回放，MTP3 另有 180 次 draft 整图回放。该组用例验证迁移后的正确性，投影重叠时长见上方原实验的 profiling。

@@ -26,3 +26,9 @@ def test_history_rows_strided_tables():
     assert desc.hot_rows[:, :4].tolist() == [[128, 256, 255, -1], [384, 0, -1, -1]]
     assert (desc.hot_rows[:, 4:] == -1).all().item()
     assert (desc.host_rows[:, 4:] == -1).all().item()
+
+    for part in (0, 1):
+        split = history_rows(plan, 2, host, hot, 128, 5, 4, parts=2, part=part)
+        torch.testing.assert_close(split.counts, (counts + 1 - part) // 2)
+        torch.testing.assert_close(split.host_rows, desc.host_rows[:, part::2])
+        torch.testing.assert_close(split.hot_rows, desc.hot_rows[:, part::2])

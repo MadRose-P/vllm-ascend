@@ -512,6 +512,7 @@ class RecentPageConfig:
     """IndexShare recent-page cache for GLM on Ascend 950."""
 
     role: Literal["off", "prefill", "decode"] = "off"
+    projection_overlap: Literal["serial", "whole", "split"] = "serial"
     echo_library: str | None = None
     bf16_indexer_library: str | None = None
 

@@ -42,6 +42,7 @@ def _history_rows(
     hot,
     src_rows,
     dst_rows,
+    part_counts,
     K: tl.constexpr,
     BLOCK: tl.constexpr,
     HOST_PAGES: tl.constexpr,
@@ -53,25 +54,35 @@ def _history_rows(
     HS: tl.constexpr,
     HX: tl.constexpr,
     TILE: tl.constexpr,
+    PARTS: tl.constexpr,
+    PART: tl.constexpr,
 ):
     req = tl.program_id(0)
     col = tl.program_id(1) * TILE + tl.arange(0, TILE)
-    offset = req * K + col
-    live = col < tl.load(counts + req)
+    count = tl.load(counts + req)
+    offset = req * K + col * PARTS + PART
+    live = col * PARTS + PART < count
+    if PARTS > 1:
+        if tl.program_id(1) == 0:
+            tl.store(part_counts + req, (count + PARTS - 1 - PART) // PARTS)
     # Echo reserves zero for padding and numbers both tokens and slots from one.
     token = tl.load(tokens + offset, mask=live, other=0) - 1
     slot = tl.load(slots + offset, mask=live, other=0) - 1
-    tl.store(src_rows + offset, _page_row(source, req, token, live, BLOCK, HOST_PAGES, SC, SS, SX))
-    tl.store(dst_rows + offset, _page_row(hot, req, slot, live, BLOCK, HOT_PAGES, HC, HS, HX))
+    out = req * (K // PARTS) + col
+    tl.store(src_rows + out, _page_row(source, req, token, live, BLOCK, HOST_PAGES, SC, SS, SX))
+    tl.store(dst_rows + out, _page_row(hot, req, slot, live, BLOCK, HOT_PAGES, HC, HS, HX))
 
 
-def history_rows(plan, batch, source_table, hot_table, block, host_blocks, hot_blocks):
+def history_rows(plan, batch, source_table, hot_table, block, host_blocks, hot_blocks, *, parts=1, part=0):
     counts = plan.buffers["miss_count"][:batch]
     tokens = plan.buffers["miss_tokens"][:batch]
     slots = plan.buffers["miss_slots"][:batch]
-    host_rows, hot_rows = torch.empty_like(tokens), torch.empty_like(slots)
     k = tokens.size(1)
-    _history_rows[(batch, k // 256)](
+    assert parts in (1, 2) and 0 <= part < parts and k % (parts * 256) == 0
+    host_rows = tokens.new_empty((batch, k // parts))
+    hot_rows = torch.empty_like(host_rows)
+    part_counts = counts if parts == 1 else torch.empty_like(counts)
+    _history_rows[(batch, k // (parts * 256))](
         tokens,
         slots,
         counts,
@@ -79,6 +90,7 @@ def history_rows(plan, batch, source_table, hot_table, block, host_blocks, hot_b
         hot_table,
         host_rows,
         hot_rows,
+        part_counts,
         k,
         block,
         host_blocks,
@@ -88,8 +100,10 @@ def history_rows(plan, batch, source_table, hot_table, block, host_blocks, hot_b
         hot_table.size(1),
         *hot_table.stride(),
         256,
+        parts,
+        part,
     )
-    return HistoryRows(host_rows, hot_rows, counts)
+    return HistoryRows(host_rows, hot_rows, part_counts)
 
 
 @triton.jit
