@@ -190,8 +190,7 @@ class RecentHiSparseImpl(AscendHiSparseImpl):
                 if table not in checked_tables:
                     check_hot_pages(current, previous, group.last_ids[:b])
                     checked_tables.add(table)
-            positions = m.positions[:n].int()
-            group.prepare(logical[:n], ids, owners, ends, positions, positions + 1, pages, block, host_blocks)
+            group.prepare(logical[:n], ids, owners, ends, m.positions[:n], pages, block, host_blocks)
         hot = rt.hot.cache
         hot_table = rt.hot_block_table[:b]
         # Layers with the same page tables can share row IDs. Each gather

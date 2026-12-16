@@ -37,7 +37,9 @@ def _pack(
     has_row = (row >= 0) & (row < rows) & (row < end) & (end - start <= width)
     real = (tl.load(ids + request) != 0) & has_row
     real &= tl.load(owners + row, mask=has_row, other=-1) == request
-    limit = tl.load(visible + row, mask=real, other=0)
+    limit = tl.load(visible + row, mask=real, other=-1).to(tl.int32)
+    if direct:
+        limit += 1
     col = tl.arange(0, K)
     value = tl.load(encoded + row * K + col, mask=real, other=-1)
     pos = value & 0x3FFFFFFF
@@ -142,7 +144,7 @@ def advance_recent(
     end = tl.load(ends + i, mask=active, other=0)
     id_now = tl.load(ids + i, mask=active, other=0)
     same = id_now == tl.load(last_ids + i, mask=active, other=0)
-    stable = tl.load(stable_by_row + tl.minimum(tl.maximum(start, 0), rows - 1), mask=active, other=0)
+    stable = tl.load(stable_by_row + tl.minimum(tl.maximum(start, 0), rows - 1), mask=active, other=0).to(tl.int32)
     old_low = tl.load(low + i, mask=active, other=0)
     old_end = tl.load(previous_end + i, mask=active, other=0)
     contiguous = same & (stable >= old_low) & (stable <= old_end)

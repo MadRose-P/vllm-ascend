@@ -108,7 +108,7 @@ class EchoGroup:
         self.slots = None
         self.history = {}
 
-    def prepare(self, indices, ids, owners, ends, positions, visible, pages, block, host_blocks):
+    def prepare(self, indices, ids, owners, ends, positions, pages, block, host_blocks):
         plan = self.plan
         batch = ids.numel()
         self.history.clear()
@@ -131,7 +131,7 @@ class EchoGroup:
             ids,
             owners,
             ends,
-            visible,
+            positions,
             pages,
             plan.width,
             block,

@@ -1051,20 +1051,25 @@ class AscendConfig:
                 model_type == "glm_moe_dsa" or (is_draft_config_context() and model_type == "deepseek_mtp")
             ):
                 raise ValueError("Recent pages require an Ascend 950 GLM IndexShare model")
-            with open(os.path.join(vc.model_config.model, "quant_model_description.json"), encoding="utf-8") as file:
-                declarations = json.load(file)
-            from vllm.model_executor.models.utils import extract_layer_index
+            # The BF16 handoff uses checkpoint-declared IndexShare precision.
+            # C8 main KV follows rc1's native per-layer Indexer selection.
+            if not self.enable_sparse_sfa_c8:
+                with open(
+                    os.path.join(vc.model_config.model, "quant_model_description.json"), encoding="utf-8"
+                ) as file:
+                    declarations = json.load(file)
+                from vllm.model_executor.models.utils import extract_layer_index
 
-            ids = {
-                extract_layer_index(name)
-                for name, value in declarations.items()
-                if name.endswith(".indexer.quant_type") and value == "FP8_DYNAMIC"
-            }
-            if not ids:
-                raise ValueError("Recent pages require checkpoint FP8_DYNAMIC indexer declarations")
-            self._sparse_li_c8_layer_ids = ids
-            self._sparse_li_c8_layer_names = set()
-            self._sparse_li_layer_filter_enabled = True
+                ids = {
+                    extract_layer_index(name)
+                    for name, value in declarations.items()
+                    if name.endswith(".indexer.quant_type") and value == "FP8_DYNAMIC"
+                }
+                if not ids:
+                    raise ValueError("Recent pages require checkpoint FP8_DYNAMIC indexer declarations")
+                self._sparse_li_c8_layer_ids = ids
+                self._sparse_li_c8_layer_names = set()
+                self._sparse_li_layer_filter_enabled = True
             if recent.role == "decode":
                 parallel = vc.parallel_config
                 if any(

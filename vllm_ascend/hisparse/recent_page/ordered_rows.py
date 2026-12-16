@@ -3,16 +3,29 @@
 """Position-ordered Echo indices carry one bit for SFA's native cutoff-tie order."""
 
 import torch
+from vllm.triton_utils import tl, triton
 
 CUTOFF_BIT = 1 << 30
+
+
+@triton.jit
+def _tag_cutoff(indices, scores, result, K: tl.constexpr, BIT: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.arange(0, K)
+    index = tl.load(indices + row * K + col)
+    score = tl.load(scores + row * K + col)
+    full = tl.load(indices + row * K + K - 1) >= 0
+    tags = full & (score == tl.min(score, 0))
+    tl.store(result + row * K + col, tl.where(tags, index | BIT, index))
 
 
 def tag_cutoff(indices, scores):
     # Short rows are returned in identity order. Their unused score slots
     # are unspecified, so suppress all tags if the final index is padding.
-    equal = scores == scores.amin(-1, keepdim=True)
-    tagged = equal & (indices[..., -1:] >= 0)
-    return torch.where(tagged, indices.bitwise_or(CUTOFF_BIT), indices)
+    result = torch.empty_like(indices)
+    width = indices.size(-1)
+    _tag_cutoff[(indices.numel() // width,)](indices, scores, result, width, CUTOFF_BIT)
+    return result
 
 
 def encode_native(indices):
