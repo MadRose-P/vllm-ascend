@@ -9,6 +9,7 @@ from typing import Any
 
 import torch
 from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
 from vllm.v1.kv_cache_interface import (
     HiSparseHotSpec,
     HiSparseResidentSpec,
@@ -35,20 +36,21 @@ def _align_hisparse_slab_views(kv_cache_config: KVCacheConfig, kv_caches: dict[s
         ):
             raise RuntimeError("HiSparse AscendStore device views require a slab alignment reservation.")
         return []
-    logical_size_bytes, alignment = reserved[0].logical_size, reserved[0].alignment
+    logical_size_bytes, alignment, tail_size = reserved[0].logical_size, reserved[0].alignment, reserved[0].tail_size
     if len(reserved) != len(device_tensors) or any(
-        (t.logical_size, t.alignment) != (logical_size_bytes, alignment) for t in reserved
+        (t.logical_size, t.alignment, t.tail_size) != (logical_size_bytes, alignment, tail_size) for t in reserved
     ):
         raise ValueError("HiSparse device views require a consistent slab alignment reservation.")
     first_view = kv_caches[reserved[0].layers[0]]
     backing_storage = first_view.untyped_storage()
-    reserved_bytes = logical_size_bytes + alignment - 1
+    storage_bytes = logical_size_bytes + tail_size
+    reserved_bytes = storage_bytes + alignment - 1
     if backing_storage.nbytes() < reserved_bytes:
         raise ValueError("HiSparse device slab is missing its reserved alignment padding.")
 
     # Skip the fewest bytes needed to reach the next aligned address (zero if aligned).
     align_offset_bytes = -backing_storage.data_ptr() % alignment
-    aligned_storage = backing_storage[align_offset_bytes : align_offset_bytes + logical_size_bytes]
+    aligned_storage = backing_storage[align_offset_bytes : align_offset_bytes + storage_bytes]
     for tensor in reserved:
         for name in tensor.layers:
             view = kv_caches[name]
@@ -67,6 +69,36 @@ def _align_hisparse_slab_views(kv_cache_config: KVCacheConfig, kv_caches: dict[s
     return reserved
 
 
+def _recent_page_c8_banks(forward_context):
+    from .recent_page.rows import PackedLayerRows
+
+    for name, layer in forward_context.items():
+        rows = getattr(getattr(layer, "impl", None), "rows", None)
+        if isinstance(rows, PackedLayerRows) and not layer.is_draft_layer:
+            yield name + HISPARSE_HOT_SUFFIX, rows
+
+
+def recent_page_c8_tail_size(forward_context) -> int:
+    from .c8 import C8_ROW_BYTES
+
+    return sum(rows.nbytes + C8_ROW_BYTES - 1 for _, rows in _recent_page_c8_banks(forward_context))
+
+
+def _bind_recent_page_c8_banks(reserved, forward_context):
+    banks = dict(_recent_page_c8_banks(forward_context))
+    if not banks:
+        return
+    if not reserved:
+        raise ValueError("Recent-page C8 banks require a shared device slab reservation.")
+    cursor = reserved[0].logical_size
+    for tensor in reserved:
+        for index, name in enumerate(tensor.layers):
+            if name in banks:
+                cursor = banks.pop(name).bind(cursor, tensor.offset + index * tensor.layer_stride)
+    if banks or cursor > reserved[0].logical_size + reserved[0].tail_size:
+        raise ValueError("Recent-page C8 banks exceed their shared slab reservation.")
+
+
 def prepare_hisparse_cache_views(
     kv_cache_config: KVCacheConfig, kv_caches: dict[str, Any], forward_context: dict[str, Any]
 ) -> None:
@@ -76,6 +108,7 @@ def prepare_hisparse_cache_views(
     """
     prepared_caches = kv_caches.copy()
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
+    _bind_recent_page_c8_banks(reserved, forward_context)
     _bind_indexer_views(prepared_caches, get_hisparse_indexer_specs(kv_cache_config), forward_context)
     kv_caches.update(prepared_caches)
     for tensor in reserved:

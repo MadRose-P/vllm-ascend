@@ -4,16 +4,17 @@
 
 import torch
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_draft_config_context
 from vllm_ascend.attention.sfa_hisparse import (
     AscendHiSparseImpl,
     finish_hisparse_kv_update,
     hisparse_write_target,
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
 from vllm_ascend.hisparse.cache_ops import scatter_packed_kv
 from vllm_ascend.hisparse.recent_page.plan import TOPK, EchoGroup, EchoPlan
-from vllm_ascend.hisparse.recent_page.rows import LayerRows, attention_rows, history_rows
+from vllm_ascend.hisparse.recent_page.rows import LayerRows, PackedLayerRows, attention_rows, history_rows
 
 
 class RecentHiSparseImpl(AscendHiSparseImpl):
@@ -25,9 +26,13 @@ class RecentHiSparseImpl(AscendHiSparseImpl):
         batch = runtime.max_num_reqs
         width = 1 + getattr(cfg.speculative_config, "num_speculative_tokens", 0)
         capacity = 4096 if width <= 2 else 8192
+        supported_dtype = (
+            self.c8_cache_dtype == torch.float8_e4m3fn
+            if self.enable_sparse_sfa_c8
+            else runtime.kv_dtype == torch.bfloat16
+        )
         if (
-            runtime.kv_dtype != torch.bfloat16
-            or self.enable_sparse_sfa_c8
+            not supported_dtype
             or (self.kv_lora_rank, self.qk_rope_head_dim, self.topk) != (512, 64, TOPK)
             or cfg.cache_config.block_size != 128
             or self.pcp_enabled
@@ -35,7 +40,7 @@ class RecentHiSparseImpl(AscendHiSparseImpl):
             or not runtime.eager_host_mirror
         ):
             raise ValueError(
-                "Recent-page decode requires GLM BF16 512+64, Top-2048, page 128, "
+                "Recent-page decode requires GLM BF16 or FP8 512+64, Top-2048, page 128, "
                 "TP1/PCP1/DCP1, eager Host mirror and sufficient HiSparse Hot rows"
             )
         device = runtime.device
@@ -53,9 +58,20 @@ class RecentHiSparseImpl(AscendHiSparseImpl):
         self.echo = shared.echo
         # Construct before KV-cache memory profiling. Graph padding can exceed B*P.
         bank_rows = max(batch * width, cfg.compilation_config.max_cudagraph_capture_size or 0)
-        self.rows = LayerRows(batch, 128, bank_rows, device)
+        self.rows = (
+            PackedLayerRows(batch, 128, bank_rows)
+            if self.enable_sparse_sfa_c8
+            else LayerRows(batch, 128, bank_rows, device)
+        )
         self.previous_hot_pages = torch.full((batch, capacity // 128), -1, device=device, dtype=torch.int32)
         runtime.echo_hot_pages = self.previous_hot_pages
+
+    def _fused_preprocess_type(self):
+        # Target decode retains the quantizer's packed rows in T before QSFA.
+        # Prolog writes straight to Resident and bypasses this KV hook.
+        if self.enable_sparse_sfa_c8 and not is_draft_config_context():
+            return None
+        return super()._fused_preprocess_type()
 
     def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata):
         super()._prepare_indexer_metadata(indexer_metadata, attn_metadata)
@@ -72,6 +88,20 @@ class RecentHiSparseImpl(AscendHiSparseImpl):
             self.echo.last_ids[m.num_decodes : m.num_reqs].zero_()
         if not n:
             return super()._exec_kv_local(kv_no_split, cos, sin, kv_cache, slots, m)
+        if self.enable_sparse_sfa_c8:
+            rope, latent, scales = AscendSFAImpl._exec_kv_local(self, kv_no_split, cos, sin, kv_cache, slots, m)
+            packed = pack_c8_components(latent.contiguous(), rope.contiguous(), scales.contiguous())
+            self._scatter_c8_kv(packed, slots.numel(), m)
+            b = m.num_decodes
+            self.rows.retain(
+                self.hisparse_cache.runtime.hot.cache,
+                packed,
+                m.req_id_per_token[:n],
+                m.positions[:n],
+                m.query_start_loc[1 : b + 1],
+                self.echo.request_ids[:b],
+            )
+            return rope, latent, scales
         k = self.rows.k[self.rows.bank :]
         v = self.rows.v[self.rows.bank :]
         if n > k.size(0):
@@ -131,6 +161,20 @@ class RecentHiSparseImpl(AscendHiSparseImpl):
         hot_table = rt.hot_block_table[:b]
         desc = history_rows(plan, b, pages, hot_table, block, host_blocks, hot.size(0))
         self.load_history(rt, desc)
+        if self.enable_sparse_sfa_c8:
+            view, base = self.rows.attention_cache(hot)
+            physical = attention_rows(
+                group.slots,
+                owners,
+                hot_table,
+                plan.capacity,
+                block,
+                hot.size(0),
+                plan.batch,
+                packed_base=base,
+                hot_stride=hot.stride(0) // C8_ROW_BYTES,
+            )
+            return self._c8_physical_attention(query[:n], rope[:n], view, physical, indices_are_mapped=True)
         physical = attention_rows(group.slots, owners, hot_table, plan.capacity, block, hot.size(0), plan.batch)
         return self._attention_physical(query[:n], rope[:n], hot, physical, pack_rows=self.rows.pack)
 

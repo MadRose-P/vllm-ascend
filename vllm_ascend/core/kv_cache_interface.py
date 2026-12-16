@@ -32,6 +32,7 @@ class AlignedKVCacheTensor(KVCacheTensor):
 
     logical_size: int
     alignment: int
+    tail_size: int = 0
 
 
 def get_kv_cache_compression_ratio(kv_cache_spec: KVCacheSpec) -> int:

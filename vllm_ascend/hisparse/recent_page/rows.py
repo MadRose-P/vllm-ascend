@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, compact_c8_indices
+
 
 @dataclass
 class HistoryRows:
@@ -106,6 +108,8 @@ def _attention_rows(
     SC: tl.constexpr,
     SS: tl.constexpr,
     SX: tl.constexpr,
+    HOT_STRIDE: tl.constexpr,
+    DIRECT_BASE: tl.constexpr,
 ):
     row = tl.program_id(0)
     owner = tl.load(owners + row)
@@ -113,11 +117,16 @@ def _attention_rows(
     slot = tl.load(slots + row * K + col)
     hist = _page_row(table, owner, slot, (slot < CAP) & (owner >= 0) & (owner < BATCH), BLOCK, PAGES, SC, SS, SX)
     direct = tl.where(slot < CAP + BLOCK, owner * BLOCK + slot - CAP, BATCH * BLOCK + slot - CAP - BLOCK)
-    tl.store(out + row * K + col, tl.where(slot >= CAP, PAGES * BLOCK + direct, hist))
+    if HOT_STRIDE != BLOCK:
+        hist = tl.where(hist >= 0, hist // BLOCK * HOT_STRIDE + hist % BLOCK, -1)
+    direct_valid = (slot >= CAP) & (owner >= 0) & (owner < BATCH)
+    tl.store(out + row * K + col, tl.where(direct_valid, DIRECT_BASE + direct, hist))
 
 
-def attention_rows(slots, owners, table, capacity, block, hot_blocks, batch_capacity):
-    """Virtual rows following the Hot slab address this layer's split recent and T banks."""
+def attention_rows(
+    slots, owners, table, capacity, block, hot_blocks, batch_capacity, *, packed_base=None, hot_stride=None
+):
+    """Translate Echo slots to BF16 virtual rows or native C8 physical row IDs."""
     out = torch.empty_like(slots)
     _attention_rows[(slots.size(0),)](
         slots,
@@ -131,8 +140,10 @@ def attention_rows(slots, owners, table, capacity, block, hot_blocks, batch_capa
         batch_capacity,
         table.size(1),
         *table.stride(),
+        block if hot_stride is None else hot_stride,
+        hot_blocks * block if packed_base is None else packed_base,
     )
-    return out
+    return out if packed_base is None else compact_c8_indices(out)
 
 
 @triton.jit
@@ -162,6 +173,34 @@ def _retain(
         y = tl.arange(0, VD)
         tl.store(recent_k + dst * KD + x, tl.load(k + row * KD + x))
         tl.store(recent_v + dst * VD + y, tl.load(v + row * VD + y))
+
+
+@triton.jit
+def _retain_packed(
+    packed,
+    bank,
+    owners,
+    positions,
+    ends,
+    ids,
+    B: tl.constexpr,
+    PAGE: tl.constexpr,
+    RING_ROWS: tl.constexpr,
+    BYTES: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.arange(0, TILE)
+    payload = tl.load(packed + row * BYTES + col, mask=col < BYTES, other=0)
+    tl.store(bank + (RING_ROWS + row) * BYTES + col, payload, mask=col < BYTES)
+    owner = tl.load(owners + row)
+    valid = (owner >= 0) & (owner < B)
+    valid &= row < tl.load(ends + owner, mask=valid, other=0)
+    valid &= tl.load(ids + owner, mask=valid, other=0) != 0
+    position = tl.load(positions + row)
+    if valid & (position >= 0):
+        recent_row = owner * PAGE + position % PAGE
+        tl.store(bank + recent_row * BYTES + col, payload, mask=col < BYTES)
 
 
 @triton.jit
@@ -227,3 +266,53 @@ class LayerRows:
             512,
             64,
         )
+
+
+class PackedLayerRows:
+    """C8 recent and T banks in the same allocation as the layer's Hot view."""
+
+    def __init__(self, batch, page, bank_rows):
+        self.page = page
+        self.ring_rows = batch * page
+        self.token_rows = triton.cdiv(bank_rows, page) * page
+        self.offset: int | None = None
+
+    @property
+    def nbytes(self):
+        return (self.ring_rows + self.token_rows) * C8_ROW_BYTES
+
+    def bind(self, cursor, hot_offset):
+        # QSFA addresses the bank relative to the layer's Hot base in packed rows.
+        self.offset = cursor + (hot_offset - cursor) % C8_ROW_BYTES
+        return self.offset + self.nbytes
+
+    def view(self, hot):
+        assert self.offset is not None
+        return hot.as_strided(
+            (self.ring_rows + self.token_rows, C8_ROW_BYTES), (C8_ROW_BYTES, 1), storage_offset=self.offset
+        ).view(torch.uint8)
+
+    def retain(self, hot, packed, owners, positions, ends, ids):
+        rows = owners.numel()
+        if rows > self.token_rows:
+            raise ValueError("decode rows exceed the profiled C8 T bank")
+        _retain_packed[(rows,)](
+            packed,
+            self.view(hot),
+            owners,
+            positions,
+            ends,
+            ids,
+            ends.numel(),
+            self.page,
+            self.ring_rows,
+            C8_ROW_BYTES,
+            triton.next_power_of_2(C8_ROW_BYTES),
+        )
+
+    def attention_cache(self, hot):
+        assert self.offset is not None
+        base = (self.offset - hot.storage_offset()) // C8_ROW_BYTES
+        rows = base + self.ring_rows + self.token_rows
+        view = hot.as_strided((rows, 1, C8_ROW_BYTES), (C8_ROW_BYTES, C8_ROW_BYTES, 1))
+        return view, base
