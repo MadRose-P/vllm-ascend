@@ -95,7 +95,7 @@ def test_int8_prolog_writes_match_sfa(capture, hisparse, pcp, monkeypatch):
             workspace = WorkspaceManager(slots.device)
             monkeypatch.setattr(sfa_hisparse, "current_workspace_manager", lambda: workspace)
             impl.index_group = NS(logical_topk_indices=slots)
-            scratch, _ = impl._pcp_prolog_workspace()
+            scratch, _ = impl._c8_prolog_workspace()
             workspace.lock()
 
         def forward():

@@ -11,6 +11,7 @@ from vllm_ascend.attention.sfa_hisparse import (
     hisparse_write_target,
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+from vllm_ascend.attention.utils import PreprocessType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
 from vllm_ascend.hisparse.cache_ops import scatter_packed_kv
 from vllm_ascend.hisparse.recent_page.plan import TOPK, EchoGroup, EchoPlan
@@ -65,6 +66,11 @@ class RecentHiSparseImpl(AscendHiSparseImpl):
         )
         self.previous_hot_pages = torch.full((batch, capacity // 128), -1, device=device, dtype=torch.int32)
         runtime.echo_hot_pages = self.previous_hot_pages
+
+    def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
+        if self.enable_sparse_sfa_c8 and self.preprocess_type is PreprocessType.PROLOG_V3:
+            self._c8_prolog_workspace()
+        return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
     def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata):
         super()._prepare_indexer_metadata(indexer_metadata, attn_metadata)
