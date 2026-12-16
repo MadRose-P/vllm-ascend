@@ -4,7 +4,7 @@
 
 import torch
 
-from vllm_ascend.ascend_config import get_ascend_config, is_draft_config_context
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.sfa_hisparse import (
     AscendHiSparseImpl,
     finish_hisparse_kv_update,
@@ -66,16 +66,42 @@ class RecentHiSparseImpl(AscendHiSparseImpl):
         self.previous_hot_pages = torch.full((batch, capacity // 128), -1, device=device, dtype=torch.int32)
         runtime.echo_hot_pages = self.previous_hot_pages
 
-    def _fused_preprocess_type(self):
-        # Target decode retains the quantizer's packed rows in T before QSFA.
-        # Prolog writes straight to Resident and bypasses this KV hook.
-        if self.enable_sparse_sfa_c8 and not is_draft_config_context():
-            return None
-        return super()._fused_preprocess_type()
-
     def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata):
         super()._prepare_indexer_metadata(indexer_metadata, attn_metadata)
         indexer_metadata.echo_decode_rows = 0 if self.hisparse_cache.draft_layer else attn_metadata.num_decode_tokens
+
+    def _write_and_retain_c8(self, packed, num_slot_rows, m):
+        self._scatter_c8_kv(packed, num_slot_rows, m)
+        b, n = m.num_decodes, m.num_decode_tokens
+        self.rows.retain(
+            self.hisparse_cache.runtime.hot.cache,
+            packed,
+            m.req_id_per_token[:n],
+            m.positions[:n],
+            m.query_start_loc[1 : b + 1],
+            self.echo.request_ids[:b],
+        )
+
+    def _sfa_preprocess_prolog_v3(self, hidden_states, kv_cache, cos, sin, slot_mapping, *, attn_metadata=None):
+        m = attn_metadata
+        if m is None or self.hisparse_cache.draft_layer:
+            return super()._sfa_preprocess_prolog_v3(hidden_states, kv_cache, cos, sin, slot_mapping, attn_metadata=m)
+        if m.num_prefills and self.hisparse_cache.runtime.is_group_leader:
+            self.echo.last_ids[m.num_decodes : m.num_reqs].zero_()
+        if not m.num_decode_tokens:
+            return super()._sfa_preprocess_prolog_v3(hidden_states, kv_cache, cos, sin, slot_mapping, attn_metadata=m)
+        # Keep Prolog's projection and quantization while routing the packed
+        # output through a dense token-indexed workspace for T and Resident.
+        scratch, local_slots = self._c8_prolog_workspace()
+        rows = hidden_states.shape[0]
+        if rows > local_slots.numel():
+            raise ValueError("HiSparse Prolog input exceeds its profiled C8 workspace")
+        result = AscendSFAImpl._sfa_preprocess_prolog_v3(
+            self, hidden_states, (scratch,), cos, sin, local_slots[:rows], attn_metadata=m
+        )
+        packed = scratch.view(torch.uint8).view(-1, C8_ROW_BYTES)[:rows]
+        self._write_and_retain_c8(packed, slot_mapping.numel(), m)
+        return result
 
     def _exec_kv_local(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata):
         m = attn_metadata
@@ -91,16 +117,7 @@ class RecentHiSparseImpl(AscendHiSparseImpl):
         if self.enable_sparse_sfa_c8:
             rope, latent, scales = AscendSFAImpl._exec_kv_local(self, kv_no_split, cos, sin, kv_cache, slots, m)
             packed = pack_c8_components(latent.contiguous(), rope.contiguous(), scales.contiguous())
-            self._scatter_c8_kv(packed, slots.numel(), m)
-            b = m.num_decodes
-            self.rows.retain(
-                self.hisparse_cache.runtime.hot.cache,
-                packed,
-                m.req_id_per_token[:n],
-                m.positions[:n],
-                m.query_start_loc[1 : b + 1],
-                self.echo.request_ids[:b],
-            )
+            self._write_and_retain_c8(packed, slots.numel(), m)
             return rope, latent, scales
         k = self.rows.k[self.rows.bank :]
         v = self.rows.v[self.rows.bank :]

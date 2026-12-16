@@ -322,7 +322,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
 
         return current_workspace_manager().get_persistent_resource(("ascend_hisparse_c8_lengths",), allocate)
 
-    def _pcp_prolog_workspace(self):
+    def _c8_prolog_workspace(self):
         def allocate():
             device = self.index_group.logical_topk_indices.device
             return (
@@ -336,7 +336,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
 
         # Layers execute sequentially on the same stream. Share scratch across
         # layers while keeping its address fixed for graph capture/replay.
-        key = ("ascend_hisparse_pcp_prolog", self._kv_staging_capacity, self.c8_cache_dtype)
+        key = ("ascend_hisparse_c8_prolog", self._kv_staging_capacity, self.c8_cache_dtype)
         return current_workspace_manager().get_persistent_resource(key, allocate)
 
     def _prolog_slot_mapping(self, mapping, num_input_rows):
@@ -372,7 +372,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if self.pcp_enabled and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
             # Prolog writes local rows before the collective. Its cache indices
             # cannot use the rank-major global Resident write mapping yet.
-            scratch, local_slots = self._pcp_prolog_workspace()
+            scratch, local_slots = self._c8_prolog_workspace()
             return super()._sfa_preprocess_prolog_v3(
                 hidden_states,
                 (scratch,),
@@ -395,7 +395,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         return result
 
     def _sync_pcp_kv_cache(self, kv_cache, attn_metadata):
-        scratch, _ = self._pcp_prolog_workspace()
+        scratch, _ = self._c8_prolog_workspace()
         rows = attn_metadata.num_input_tokens
         packed = scratch.view(torch.int8).view(-1, scratch.shape[-1])[:rows]
         # Preserve C8 latent, BF16 RoPE and FP32 scales byte-for-byte. The
@@ -420,7 +420,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if self.enable_sparse_sfa_c8:
             self._c8_length_workspace()
             if self.pcp_enabled:
-                self._pcp_prolog_workspace()
+                self._c8_prolog_workspace()
         else:
             self._workspace(hidden_states.dtype)
         if self.qk_rope_head_dim and not self.enable_sparse_sfa_c8:
