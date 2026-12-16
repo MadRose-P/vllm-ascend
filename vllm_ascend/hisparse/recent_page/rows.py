@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, compact_c8_indices
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
 
 @dataclass
@@ -95,6 +95,22 @@ def history_rows(plan, batch, source_table, hot_table, block, host_blocks, hot_b
 
 
 @triton.jit
+def _check_hot_pages(current, previous, request_ids, PAGES: tl.constexpr, STRIDE: tl.constexpr, STEP: tl.constexpr):
+    req = tl.program_id(0)
+    page = tl.arange(0, PAGES)
+    address = previous + req * PAGES + page
+    now = tl.load(current + req * STRIDE + page * STEP)
+    old = tl.load(address)
+    tl.store(address, now)
+    changed = tl.max((now != old).to(tl.int32), 0)
+    tl.store(request_ids + req, 0, mask=changed != 0)
+
+
+def check_hot_pages(current, previous, request_ids):
+    _check_hot_pages[(current.size(0),)](current, previous, request_ids, current.size(1), *current.stride())
+
+
+@triton.jit
 def _attention_rows(
     slots,
     owners,
@@ -110,6 +126,7 @@ def _attention_rows(
     SX: tl.constexpr,
     HOT_STRIDE: tl.constexpr,
     DIRECT_BASE: tl.constexpr,
+    COMPACT: tl.constexpr,
 ):
     row = tl.program_id(0)
     owner = tl.load(owners + row)
@@ -120,7 +137,12 @@ def _attention_rows(
     if HOT_STRIDE != BLOCK:
         hist = tl.where(hist >= 0, hist // BLOCK * HOT_STRIDE + hist % BLOCK, -1)
     direct_valid = (slot >= CAP) & (owner >= 0) & (owner < BATCH)
-    tl.store(out + row * K + col, tl.where(direct_valid, DIRECT_BASE + direct, hist))
+    physical = tl.where(direct_valid, DIRECT_BASE + direct, hist)
+    if COMPACT:
+        valid = physical >= 0
+        prefix = tl.cumsum(valid.to(tl.int32), 0)
+        col = tl.where(valid, prefix - 1, tl.sum(valid.to(tl.int32), 0) + col - prefix)
+    tl.store(out + row * K + col, physical)
 
 
 def attention_rows(
@@ -142,8 +164,9 @@ def attention_rows(
         *table.stride(),
         block if hot_stride is None else hot_stride,
         hot_blocks * block if packed_base is None else packed_base,
+        packed_base is not None,
     )
-    return out if packed_base is None else compact_c8_indices(out)
+    return out
 
 
 @triton.jit
@@ -176,31 +199,51 @@ def _retain(
 
 
 @triton.jit
-def _retain_packed(
+def _write_packed_rows(
     packed,
     bank,
     owners,
     positions,
     ends,
     ids,
+    resident,
+    resident_slots,
+    valid_write_rows,
     B: tl.constexpr,
     PAGE: tl.constexpr,
     RING_ROWS: tl.constexpr,
     BYTES: tl.constexpr,
+    ROWS: tl.constexpr,
+    DECODE_ROWS: tl.constexpr,
+    WRITE_ROWS: tl.constexpr,
+    RESIDENT_ROWS: tl.constexpr,
+    RESIDENT_BLOCK: tl.constexpr,
+    RESIDENT_STRIDE: tl.constexpr,
     TILE: tl.constexpr,
 ):
     row = tl.program_id(0)
-    col = tl.arange(0, TILE)
-    payload = tl.load(packed + row * BYTES + col, mask=col < BYTES, other=0)
-    tl.store(bank + (RING_ROWS + row) * BYTES + col, payload, mask=col < BYTES)
     owner = tl.load(owners + row)
     valid = (owner >= 0) & (owner < B)
-    valid &= row < tl.load(ends + owner, mask=valid, other=0)
+    end = tl.load(ends + owner, mask=valid, other=0)
+    valid &= row < end
     valid &= tl.load(ids + owner, mask=valid, other=0) != 0
-    position = tl.load(positions + row)
-    if valid & (position >= 0):
-        recent_row = owner * PAGE + position % PAGE
-        tl.store(bank + recent_row * BYTES + col, payload, mask=col < BYTES)
+    start = tl.load(ends + owner - 1, mask=valid & (owner > 0), other=0)
+    valid &= row >= start
+    position = tl.load(positions + row, mask=valid, other=-1)
+    recent = valid & (position >= 0)
+    if DECODE_ROWS != ROWS:
+        last_position = tl.load(positions + end - 1, mask=valid, other=0)
+        recent &= position >= last_position - PAGE + 1
+    write_token = valid & (row < DECODE_ROWS)
+    slot = tl.load(resident_slots + row, mask=(row < WRITE_ROWS) & (row < tl.load(valid_write_rows)), other=-1)
+    write_resident = (slot >= 0) & (slot < RESIDENT_ROWS)
+    col = tl.arange(0, TILE)
+    payload = tl.load(packed + row * BYTES + col, mask=(recent | write_token | write_resident) & (col < BYTES), other=0)
+    recent_row = owner * PAGE + position % PAGE
+    tl.store(bank + recent_row * BYTES + col, payload, mask=recent & (col < BYTES))
+    tl.store(bank + (RING_ROWS + row) * BYTES + col, payload, mask=write_token & (col < BYTES))
+    offset = slot.to(tl.int64) // RESIDENT_BLOCK * RESIDENT_STRIDE + slot % RESIDENT_BLOCK * BYTES
+    tl.store(resident + offset + col, payload, mask=write_resident & (col < BYTES))
 
 
 @triton.jit
@@ -276,15 +319,21 @@ class PackedLayerRows:
         self.ring_rows = batch * page
         self.token_rows = triton.cdiv(bank_rows, page) * page
         self.offset: int | None = None
+        self.key_length: torch.Tensor | None = None
 
     @property
     def nbytes(self):
         return (self.ring_rows + self.token_rows) * C8_ROW_BYTES
 
-    def bind(self, cursor, hot_offset):
+    def bind(self, cursor, hot_offset, device):
         # QSFA addresses the bank relative to the layer's Hot base in packed rows.
         self.offset = cursor + (hot_offset - cursor) % C8_ROW_BYTES
-        return self.offset + self.nbytes
+        end = self.offset + self.nbytes
+        rows = (end - hot_offset) // C8_ROW_BYTES
+        if rows > torch.iinfo(torch.int32).max:
+            raise ValueError("Recent-page C8 physical row IDs must fit int32")
+        self.key_length = torch.full((1,), rows, dtype=torch.int32, device=device)
+        return end
 
     def view(self, hot):
         assert self.offset is not None
@@ -292,22 +341,31 @@ class PackedLayerRows:
             (self.ring_rows + self.token_rows, C8_ROW_BYTES), (C8_ROW_BYTES, 1), storage_offset=self.offset
         ).view(torch.uint8)
 
-    def retain(self, hot, packed, owners, positions, ends, ids):
-        rows = owners.numel()
-        if rows > self.token_rows:
+    def write(self, hot, packed, owners, positions, ends, ids, resident, slots, valid_write_rows, *, decode_rows):
+        if decode_rows > self.token_rows:
             raise ValueError("decode rows exceed the profiled C8 T bank")
-        _retain_packed[(rows,)](
+        _write_packed_rows[(owners.numel(),)](
             packed,
             self.view(hot),
             owners,
             positions,
             ends,
             ids,
+            resident,
+            slots,
+            valid_write_rows,
             ends.numel(),
             self.page,
             self.ring_rows,
             C8_ROW_BYTES,
+            owners.numel(),
+            decode_rows,
+            slots.numel(),
+            resident.size(0) * resident.size(1),
+            resident.size(1),
+            resident.stride(0),
             triton.next_power_of_2(C8_ROW_BYTES),
+            multibuffer=False,
         )
 
     def attention_cache(self, hot):

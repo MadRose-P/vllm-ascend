@@ -84,7 +84,7 @@ def recent_page_c8_tail_size(forward_context) -> int:
     return sum(rows.nbytes + C8_ROW_BYTES - 1 for _, rows in _recent_page_c8_banks(forward_context))
 
 
-def _bind_recent_page_c8_banks(reserved, forward_context):
+def _bind_recent_page_c8_banks(reserved, kv_caches, forward_context):
     banks = dict(_recent_page_c8_banks(forward_context))
     if not banks:
         return
@@ -94,7 +94,9 @@ def _bind_recent_page_c8_banks(reserved, forward_context):
     for tensor in reserved:
         for index, name in enumerate(tensor.layers):
             if name in banks:
-                cursor = banks.pop(name).bind(cursor, tensor.offset + index * tensor.layer_stride)
+                cursor = banks.pop(name).bind(
+                    cursor, tensor.offset + index * tensor.layer_stride, kv_caches[name].device
+                )
     if banks or cursor > reserved[0].logical_size + reserved[0].tail_size:
         raise ValueError("Recent-page C8 banks exceed their shared slab reservation.")
 
@@ -108,7 +110,7 @@ def prepare_hisparse_cache_views(
     """
     prepared_caches = kv_caches.copy()
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
-    _bind_recent_page_c8_banks(reserved, forward_context)
+    _bind_recent_page_c8_banks(reserved, prepared_caches, forward_context)
     _bind_indexer_views(prepared_caches, get_hisparse_indexer_specs(kv_cache_config), forward_context)
     kv_caches.update(prepared_caches)
     for tensor in reserved:

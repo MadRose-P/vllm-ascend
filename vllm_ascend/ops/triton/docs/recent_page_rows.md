@@ -6,6 +6,6 @@ The Ascend 950 HiSparse backend separates current verification rows from each re
 
 `LayerRows.retain` copies the current BF16 rows to the request's ring. `attention_rows` and `LayerRows.pack` select historical, recent and current KV for SFA. Latent and RoPE widths are 512 and 64. The kernels operate on device inputs during graph capture and replay.
 
-`PackedLayerRows.retain` stores native C8 payload bytes in T and in the live request's ring. `attention_rows` uses the physical Hot stride and the direct bank's slab offset in units of packed rows. The C8 path compacts invalid rows before calling native QSFA.
+`PackedLayerRows.write` copies native C8 payload bytes to Resident, T and the live request's ring. `attention_rows` uses the physical Hot stride and the direct bank's slab offset in units of packed rows. The C8 path compacts valid indices in their original order before calling native QSFA.
 
 The [device regression](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_recent_page_rows.py) checks noncontiguous page tables, request-local miss counts, numbering, padding, and byte-preserving C8 addressing.

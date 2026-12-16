@@ -106,10 +106,12 @@ class EchoGroup:
         self.last_ids = torch.zeros(plan.batch, dtype=torch.long, device=plan.htd.device)
         self.request_ids = torch.zeros_like(self.last_ids)
         self.slots = None
+        self.history = {}
 
     def prepare(self, indices, ids, owners, ends, positions, visible, pages, block, host_blocks):
         plan = self.plan
         batch = ids.numel()
+        self.history.clear()
         advance_recent[(1,)](
             ids,
             ends,

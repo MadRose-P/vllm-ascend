@@ -4,7 +4,7 @@
 
 ## 从 QKV 到 Load
 
-1. 纯 decode 的新 KV 经 RMSNorm/RoPE 后进入本层的 T 区。新行同时写入框架的 Resident 供原生 Host mirror 归档，并保存在每请求最近 128 个位置的环形页中。混合批只对 decode 前缀执行近期页逻辑。MTP draft 使用原生 HiSparse 的生命周期。
+1. 新 KV 经 RMSNorm/RoPE 后写入框架的 Resident，供原生 Host mirror 归档。目标层将 decode 前缀的新行写入本层的 T 区和每请求的近期环形页。MTP draft 使用原生 HiSparse 的生命周期。
 2. IndexShare 组首按位置信息把可从 T 和近期页读取的 token 排除，再对其余有序 TopK 运行一次 Echo。组内各层共用规划结果。请求换行、重新入场、位置不连续及组内 Hot 页重新分配均会使相应的状态失效。
 3. 每层用自己的 Host 和 Hot 页表将 Echo 的逻辑 miss 翻译为物理行。串行分支在主流调用 `RecentHiSparseImpl.load_history(runtime, descriptors)`。随后按原生 TopK 列序映射到 Hot、环形页和 T，交给框架 SFA。[Attention 接入点](../../../../vllm_ascend/hisparse/recent_page/attention.py) · [物理行映射](../../../../vllm_ascend/hisparse/recent_page/rows.py)
 
@@ -20,7 +20,9 @@
 
 使用 Ascend 950 上框架原生的 `kv_cache_dtype=fp8`。主 KV 的 C8 行包含 512 字节 E4M3FN latent、128 字节 BF16 RoPE 和 16 字节 FP32 scale。QLI Indexer 有独立的 dtype 配置。近期页与 T 保留规范的 packed 字节，Resident、Host 和 Hot 沿用框架布局。
 
-目标层用框架的 C8 量化路径生成一次 packed 行，供 T、近期页与 Resident 共用。QSFA 使用 BF16 query，在算子内读取量化的 latent 与 scales。近期页和 T 占用同一设备 slab 的尾部，SFA 通过 packed 行号直接访问三处 KV。历史 Load 的 `host_rows`、`hot_rows` 仍是页内物理行号。SFA 的 packed 行号由本层 stride 和 slab 偏移计算。
+框架的 C8 量化路径生成 packed 行。目标层通过一次设备写入将有效行分发到 Resident、每请求的近期环形页和本轮验证使用的 T 区。QSFA 使用 BF16 query，在算子内读取量化的 latent 与 scales。近期页和 T 占用同一设备 slab 的尾部，SFA 通过 packed 行号直接访问 Hot、近期页和 T。历史 Load 使用各自内存池的物理行号。SFA 的 packed 行号由本层 stride 和 slab 偏移计算。
+
+IndexShare 组内使用同一对 Host 和 Hot 页表的层共用行号描述符。每层按自身的 `runtime.host_cache` 和 `runtime.hot.cache` 做 Load。描述符的有效范围为当前回放内的当前 IndexShare 组，改造侧流时需要以该组下次覆写描述符为同步边界。
 
 ## 0.32 容器中的版本配套
 
