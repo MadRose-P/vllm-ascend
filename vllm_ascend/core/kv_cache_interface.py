@@ -52,6 +52,7 @@ class AlignedKVCacheTensor(KVCacheTensor):
 
     logical_size: int
     alignment: int
+    tail_size: int = 0
 
 
 def may_override_num_blocks(vllm_config: VllmConfig, num_blocks: int) -> int:

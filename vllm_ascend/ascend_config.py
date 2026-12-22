@@ -664,6 +664,21 @@ class ExpertOffloadConfig:
 
 
 @config
+class RecentPageConfig:
+    """IndexShare recent-page cache for GLM on Ascend 950."""
+
+    role: Literal["off", "prefill", "decode"] = "off"
+    echo_library: str | None = None
+    bf16_indexer_library: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_libraries(self):
+        if self.role == "decode" and not (self.echo_library and self.bf16_indexer_library):
+            raise ValueError("Recent-page decode requires echo_library and bf16_indexer_library")
+        return self
+
+
+@config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
 
@@ -907,6 +922,7 @@ class AscendConfig:
     xlite_graph_config: XliteGraphConfig = dataclasses.field(default_factory=lambda: XliteGraphConfig())
     finegrained_tp_config: FinegrainedTPConfig = dataclasses.field(default_factory=lambda: FinegrainedTPConfig())
     scheduler_config: SchedulerConfig = dataclasses.field(default_factory=lambda: SchedulerConfig())
+    recent_page_config: RecentPageConfig = dataclasses.field(default_factory=RecentPageConfig)
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
@@ -1236,6 +1252,26 @@ class AscendConfig:
             self._sparse_li_c4_layer_names,
         ) = self._parse_sparse_li_layers_from_quant_config(quant_config, ("W8A8_MXFP8",))
         self._sparse_li_layer_filter_enabled = self._has_sparse_li_layer_config(quant_config)
+        if self.recent_page_config.role != "off":
+            model_type = vc.model_config.hf_text_config.model_type
+            if not is_950() or not (
+                model_type == "glm_moe_dsa" or (is_draft_config_context() and model_type == "deepseek_mtp")
+            ):
+                raise ValueError("Recent pages require an Ascend 950 GLM IndexShare model")
+            if self.recent_page_config.role == "decode":
+                parallel = vc.parallel_config
+                if any(
+                    size != 1
+                    for size in (
+                        parallel.tensor_parallel_size,
+                        parallel.pipeline_parallel_size,
+                        parallel.decode_context_parallel_size,
+                        parallel.prefill_context_parallel_size,
+                    )
+                ):
+                    raise ValueError("Recent-page decode requires TP1, PP1, DCP1 and PCP1")
+                if not getattr(vc.attention_config.hisparse_config, "reserve_hot_on_admission", False):
+                    raise ValueError("Recent-page decode requires the v0.35.0 Hot admission patch and reservation")
         # vLLM #60517 removed the torch.compile-based sequence-parallelism pass
         # (and `PassConfig.enable_sp`).
 

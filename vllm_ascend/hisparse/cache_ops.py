@@ -126,6 +126,7 @@ class HiSparseNPUOps:
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
+        self.recent_resolver = None
         self.host_mapping = host_mapping
         self.workspace = workspace
         self.attention_capacity = attention_capacity
@@ -168,6 +169,20 @@ class HiSparseNPUOps:
         evicting LRU slots. Update residency and output plans in place using the
         persistent workspace; host KV payloads are copied by the gather stage.
         """
+        if self.recent_resolver is not None:
+            if valid_counts is not None or miss_mask is not None or resolved_global_indices is not None:
+                raise ValueError("Recent pages require the compact HiSparse swap ABI")
+            self.recent_resolver(
+                global_indices,
+                request_ids,
+                source_block_table,
+                hot_block_table,
+                attention_indices,
+                swap_host_physical_rows,
+                swap_device_physical_rows,
+                swap_counts,
+            )
+            return
         workspace = self.workspace
         if workspace is None:
             raise RuntimeError("HiSparse resolver workspace must be prepared before forward")

@@ -594,8 +594,13 @@ class NPUModelRunner(GPUModelRunner):
                 else set()
             )
         allocation_config = kv_cache_config
-        if is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
-            allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
+        tail_size = 0
+        if self.vllm_config.attention_config.hisparse_config is not None:
+            from vllm_ascend.hisparse.binding import recent_page_c8_tail_size
+
+            tail_size = recent_page_c8_tail_size(self.compilation_config.static_forward_context)
+        if tail_size or is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
+            allocation_config = aligned_hisparse_allocation_config(kv_cache_config, tail_size=tail_size)
         with graph_manager_wrapper(self):
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
             # PCP owns the local-row capacity; FIA may append one padding

@@ -587,6 +587,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         *,
         indices_are_mapped=False,
         lengths=None,
+        pack_rows=None,
     ):
         if self.enable_sparse_sfa_c8:
             return self._c8_physical_attention(
@@ -616,7 +617,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
             valid = physical >= 0
             valid_lengths = valid.sum(dim=-1, dtype=torch.int32)
             selected_latent, selected_rope = latent[:count], rope[:count]
-            pack_attention_rows(packed_cache, physical, selected_latent, selected_rope, self.kv_lora_rank)
+            pack = pack_rows or pack_attention_rows
+            pack(packed_cache, physical, selected_latent, selected_rope, self.kv_lora_rank)
             selected_indices = torch.where(valid[:, None, :], indices, -1)
             result = torch.ops._C_ascend.npu_sparse_flash_attention(
                 query=query[start:end],
@@ -727,6 +729,39 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
         return output
 
+    def _decode_physical(self, ql_nope, q_pe, logical, metadata):
+        cache = self.hisparse_cache
+        num_decode = metadata.num_decode_tokens
+        if vllm_version_is("0.35.0"):
+            resolve_residency = cache.swap_in
+            host_block_table = cache.source_block_table
+        else:
+            resolve_residency = cache.resolve_residency
+            host_block_table = cache.host_block_table
+        assert host_block_table is not None
+        # Keep mixed prefill/decode batches on the NPU residency resolver.
+        # The generic index-group resident shortcut uses the CUDA sparse
+        # index converter when a batch also contains prefill tokens.
+        physical = resolve_residency(
+            metadata.req_id_per_token[:num_decode],
+            block_table=host_block_table,
+            logical_topk_indices=logical[:num_decode],
+            block_size=metadata.block_size,
+            num_valid_rows=metadata.query_start_loc[-1:],
+        )
+        lengths = None
+        if self.enable_sparse_sfa_c8:
+            query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
+            lengths = query_lengths[num_decode : num_decode + 1], key_length
+        return self._attention_physical(
+            ql_nope[:num_decode],
+            q_pe[:num_decode] if q_pe is not None else None,
+            self.index_group.physical_kv_cache(self.index_group_index),
+            physical,
+            indices_are_mapped=cache.runtime.cache_ops.attention_capacity > 0,
+            lengths=lengths,
+        )
+
     def _execute_sparse_flash_attention_process(
         self,
         ql_nope,
@@ -752,37 +787,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
         if num_decode:
-            if vllm_version_is("0.35.0"):
-                resolve_residency = cache.swap_in
-                host_block_table = cache.source_block_table
-            else:
-                resolve_residency = cache.resolve_residency
-                host_block_table = cache.host_block_table
-            assert host_block_table is not None
-            # Keep mixed prefill/decode batches on the NPU residency resolver.
-            # The generic index-group resident shortcut uses the CUDA sparse
-            # index converter when a batch also contains prefill tokens.
-            physical = resolve_residency(
-                metadata.req_id_per_token[:num_decode],
-                block_table=host_block_table,
-                logical_topk_indices=logical[:num_decode],
-                block_size=metadata.block_size,
-                num_valid_rows=metadata.query_start_loc[-1:],
-            )
-            lengths = None
-            if self.enable_sparse_sfa_c8:
-                query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
-                lengths = query_lengths[num_decode : num_decode + 1], key_length
-            outputs.append(
-                self._attention_physical(
-                    ql_nope[:num_decode],
-                    q_pe[:num_decode] if q_pe is not None else None,
-                    self.index_group.physical_kv_cache(self.index_group_index),
-                    physical,
-                    indices_are_mapped=cache.runtime.cache_ops.attention_capacity > 0,
-                    lengths=lengths,
-                )
-            )
+            outputs.append(self._decode_physical(ql_nope, q_pe, logical, metadata))
         if metadata.num_prefills:
             query = ql_nope[num_decode:]
             query_rope = q_pe[num_decode:] if q_pe is not None else None

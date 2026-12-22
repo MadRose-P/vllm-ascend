@@ -28,6 +28,15 @@ class HiSparseConnector(CoreHiSparseConnector):
 
     _restoring: set[str] | None = None
 
+    def start_load_kv(self, forward_context, **kwargs):
+        super().start_load_kv(forward_context, **kwargs)
+        worker = self.connector_worker
+        if worker is not None and any(hasattr(rt.index_group, "echo") for rt in worker.leader_runtimes):
+            from vllm_ascend.hisparse.recent_page.plan import update_request_ids
+
+            metadata = self._get_connector_metadata()
+            update_request_ids(worker, kwargs.get("request_ids"), metadata.admitted_request_ids)
+
     def enable_async_restore(self) -> None:
         if self.connector_worker is not None:
             self.connector_worker.async_restore = True

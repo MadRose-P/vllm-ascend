@@ -123,7 +123,7 @@ def build_pool_key_namespace(
     return f"{_HISPARSE_POOL_KEY_NAMESPACE}:{digest}"
 
 
-def aligned_hisparse_allocation_config(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
+def aligned_hisparse_allocation_config(kv_cache_config: KVCacheConfig, *, tail_size: int = 0) -> KVCacheConfig:
     """Reserve alignment padding once for the device slab shared by all device descriptors.
 
     Core uses their common size for one allocation. Only the device descriptors need
@@ -144,9 +144,10 @@ def aligned_hisparse_allocation_config(kv_cache_config: KVCacheConfig) -> KVCach
         if t.host_resident
         else AlignedKVCacheTensor(
             **{f.name: getattr(t, f.name) for f in fields(KVCacheTensor) if f.init and f.name != "size"},
-            size=size + DEVICE_BUFFER_ALIGNMENT - 1,
+            size=size + tail_size + DEVICE_BUFFER_ALIGNMENT - 1,
             logical_size=size,
             alignment=DEVICE_BUFFER_ALIGNMENT,
+            tail_size=tail_size,
         )
         for t in original_tensors
     ]
